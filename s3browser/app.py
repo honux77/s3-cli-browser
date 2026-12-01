@@ -1,0 +1,609 @@
+"""Two-panel (commander-style) TUI for browsing local files and S3."""
+
+from __future__ import annotations
+
+import os
+import time
+from datetime import datetime
+
+from rich.text import Text
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.widgets import DataTable, Footer, Label, Static
+
+from .backends import Backend, Entry, LocalBackend, S3Backend
+from .dialogs import ConfirmDialog, InputDialog
+from .transfer import copy_entries, move_entries
+
+SEARCH_LIMIT = 5000
+
+
+def human_size(n: int | None) -> str:
+    if n is None:
+        return "<DIR>"
+    size = float(n)
+    for unit in ("B", "K", "M", "G", "T"):
+        if size < 1024 or unit == "T":
+            return f"{int(size)}{unit}" if unit == "B" else f"{size:.1f}{unit}"
+        size /= 1024
+    return str(n)
+
+
+def fmt_time(t: datetime | None) -> str:
+    if t is None:
+        return ""
+    if t.tzinfo is not None:
+        t = t.astimezone()
+    return t.strftime("%Y-%m-%d %H:%M")
+
+
+def parse_location(loc: str) -> tuple[str, str]:
+    """'s3://bucket/prefix' -> ('s3', 'bucket/prefix/'); anything else -> ('local', abspath)."""
+    if loc.startswith("s3://"):
+        path = loc[5:].lstrip("/")
+        if path and not path.endswith("/"):
+            path += "/"
+        return "s3", path
+    return "local", os.path.abspath(os.path.expanduser(loc))
+
+
+UP = Entry(name="..", path="", is_dir=True)
+
+
+class FilePanel(Vertical):
+    DEFAULT_CSS = """
+    FilePanel { border: round $panel-lighten-2; width: 1fr; }
+    FilePanel.active { border: round $accent; }
+    FilePanel > .path { width: 1fr; background: $panel; padding: 0 1; text-style: bold; }
+    FilePanel.active > .path { background: $accent 40%; }
+    FilePanel > DataTable { height: 1fr; }
+    FilePanel > .info { width: 1fr; color: $text-muted; padding: 0 1; }
+    """
+
+    def __init__(self, backend: Backend, path: str, *, id: str) -> None:
+        super().__init__(id=id)
+        self.backend = backend
+        self.path = path
+        self.entries: list[Entry] = []
+        self.marked: set[str] = set()
+        self.search: tuple[str, str] | None = None  # (pattern, base path)
+        self.last_paths: dict[str, str] = {backend.kind: path}
+
+    def compose(self) -> ComposeResult:
+        yield Label("", classes="path")
+        table = DataTable(cursor_type="row", zebra_stripes=False)
+        table.add_column("Name", key="name", width=40)
+        table.add_column("Size", key="size", width=9)
+        table.add_column("Modified", key="mtime", width=16)
+        yield table
+        yield Label("", classes="info")
+
+    def on_mount(self) -> None:
+        self.reload()
+
+    def on_resize(self) -> None:
+        # stretch the Name column so the table never scrolls horizontally
+        table = self.table
+        fixed = sum(c.width + 2 * table.cell_padding for k, c in table.columns.items() if k.value != "name")
+        width = self.content_size.width - fixed - 2 * table.cell_padding - 2  # 2 = scrollbar
+        col = table.columns[next(k for k in table.columns if k.value == "name")]
+        col.width = max(12, width)
+        col.auto_width = False
+        table._require_update_dimensions = True
+        table.refresh(layout=True)
+
+    @property
+    def table(self) -> DataTable:
+        return self.query_one(DataTable)
+
+    @property
+    def location(self) -> str:
+        """Directory that operations targeting this panel should use."""
+        return self.search[1] if self.search else self.path
+
+    # ------------------------------------------------------------ loading
+
+    def reload(self, focus_name: str | None = None) -> None:
+        if focus_name is None and self.entries and self.table.row_count:
+            cur = self.current()
+            focus_name = cur.path if cur else None
+        if self.search:
+            self.run_search(*self.search)
+        else:
+            self.load(self.path, focus_name)
+
+    def load(self, path: str, focus_path: str | None = None) -> None:
+        self.search = None
+        self._set_path_label(self.backend.display(path) + "  (loading…)")
+        self._load_worker(path, focus_path)
+
+    @work(thread=True, exclusive=True, group="load")
+    def _load_worker(self, path: str, focus_path: str | None) -> None:
+        try:
+            entries = self.backend.list(path)
+        except Exception as exc:  # noqa: BLE001
+            self.app.call_from_thread(self._load_failed, path, exc)
+            return
+        entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+        self.app.call_from_thread(self._show, path, entries, focus_path)
+
+    def _load_failed(self, path: str, exc: Exception) -> None:
+        self._set_path_label(self.backend.display(self.path))
+        self.app.show_error(f"Cannot open {self.backend.display(path)}: {exc}")
+
+    def _show(self, path: str, entries: list[Entry], focus_path: str | None) -> None:
+        if path != self.path:
+            self.marked.clear()
+        self.path = path
+        self.last_paths[self.backend.kind] = path
+        up = [UP] if self.backend.parent(path) is not None else []
+        self._fill(up + entries, focus_path)
+        self._set_path_label(self.backend.display(path))
+
+    def run_search(self, pattern: str, base: str) -> None:
+        self.search = (pattern, base)
+        self._set_path_label(f"search '{pattern}' in {self.backend.display(base)}  (searching…)")
+        self._search_worker(pattern, base)
+
+    @work(thread=True, exclusive=True, group="load")
+    def _search_worker(self, pattern: str, base: str) -> None:
+        results: list[Entry] = []
+        try:
+            for e in self.backend.search(base, pattern):
+                results.append(e)
+                if len(results) >= SEARCH_LIMIT:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            self.app.call_from_thread(self._search_failed, exc)
+            return
+        results.sort(key=lambda e: (not e.is_dir, e.display.lower()))
+        self.app.call_from_thread(self._show_search, pattern, base, results)
+
+    def _search_failed(self, exc: Exception) -> None:
+        self.search = None
+        self._set_path_label(self.backend.display(self.path))
+        self.app.show_error(f"Search failed: {exc}")
+
+    def _show_search(self, pattern: str, base: str, results: list[Entry]) -> None:
+        self.marked.clear()
+        self._fill([UP] + results, None)
+        more = "+" if len(results) >= SEARCH_LIMIT else ""
+        self._set_path_label(
+            f"search '{pattern}' in {self.backend.display(base)}  — {len(results)}{more} found (Esc to exit)"
+        )
+
+    # ------------------------------------------------------------ rendering
+
+    def _fill(self, entries: list[Entry], focus_path: str | None) -> None:
+        self.entries = entries
+        table = self.table
+        table.clear()
+        focus_row = 0
+        for i, e in enumerate(entries):
+            table.add_row(*self._row(e), key=str(i))
+            if focus_path and e.path == focus_path:
+                focus_row = i
+        if entries:
+            table.move_cursor(row=focus_row)
+        self._update_info()
+
+    def _row(self, e: Entry) -> tuple:
+        marked = e.path in self.marked
+        if e is UP:
+            name = Text("..", style="bold")
+        elif e.is_dir:
+            name = Text(("* " if marked else "") + e.display + "/", style="bold #5fafff")
+        else:
+            name = Text(("* " if marked else "") + e.display)
+        if marked:
+            name.stylize("bold yellow")
+        size = "" if e is UP else human_size(None if e.is_dir else e.size)
+        if e.is_bucket:
+            size = "<BKT>"
+        return name, Text(size, justify="right"), fmt_time(e.mtime)
+
+    def _refresh_row(self, i: int) -> None:
+        name, size, mtime = self._row(self.entries[i])
+        key = str(i)
+        self.table.update_cell(key, "name", name)
+        self.table.update_cell(key, "size", size)
+        self.table.update_cell(key, "mtime", mtime)
+
+    def _set_path_label(self, text: str) -> None:
+        tag = "S3" if self.backend.kind == "s3" else "LOCAL"
+        label = Text(f" {tag} ", style="bold reverse")
+        label.append(" " + text)
+        self.query_one(".path", Label).update(label)
+
+    def _update_info(self) -> None:
+        files = [e for e in self.entries if e is not UP]
+        n_dirs = sum(e.is_dir for e in files)
+        total = sum(e.size or 0 for e in files if not e.is_dir)
+        info = f"{n_dirs} dirs, {len(files) - n_dirs} files, {human_size(total)}"
+        if self.marked:
+            msize = sum(e.size or 0 for e in files if e.path in self.marked and not e.is_dir)
+            info += f"   |   marked: {len(self.marked)} ({human_size(msize)})"
+        self.query_one(".info", Label).update(Text(info))
+
+    # ------------------------------------------------------------ selection
+
+    def current(self) -> Entry | None:
+        row = self.table.cursor_row
+        if 0 <= row < len(self.entries):
+            return self.entries[row]
+        return None
+
+    def selection(self) -> list[Entry]:
+        if self.marked:
+            return [e for e in self.entries if e.path in self.marked]
+        cur = self.current()
+        return [cur] if cur and cur is not UP else []
+
+    def toggle_mark(self) -> None:
+        row = self.table.cursor_row
+        if not (0 <= row < len(self.entries)):
+            return
+        e = self.entries[row]
+        if e is not UP and not e.is_bucket:
+            self.marked.symmetric_difference_update({e.path})
+            self._refresh_row(row)
+            self._update_info()
+        if row + 1 < len(self.entries):
+            self.table.move_cursor(row=row + 1)
+
+    def mark_all(self) -> None:
+        paths = {e.path for e in self.entries if e is not UP and not e.is_bucket}
+        self.marked = set() if paths <= self.marked else paths
+        for i in range(len(self.entries)):
+            self._refresh_row(i)
+        self._update_info()
+
+    # ------------------------------------------------------------ navigation
+
+    def open_current(self) -> None:
+        e = self.current()
+        if e is None:
+            return
+        if e is UP:
+            self.go_up()
+        elif self.search:
+            # jump to the folder (or the folder containing the file)
+            if e.is_dir:
+                self.load(e.path)
+            else:
+                self.load(self.backend.parent(e.path) or self.backend.root(), e.path)
+        elif e.is_dir:
+            self.load(e.path)
+
+    def go_up(self) -> None:
+        if self.search:
+            self.load(self.search[1])
+            return
+        parent = self.backend.parent(self.path)
+        if parent is not None:
+            self.load(parent, focus_path=self.path)
+
+    def set_backend(self, backend: Backend, path: str | None = None) -> None:
+        self.last_paths[self.backend.kind] = self.path
+        self.backend = backend
+        self.marked.clear()
+        self.entries = []
+        self.load(path if path is not None else self.last_paths.get(backend.kind, backend.root()))
+
+
+class StatusBar(Static):
+    DEFAULT_CSS = """
+    StatusBar { height: 1; padding: 0 1; background: $boost; }
+    StatusBar.error { background: $error 40%; }
+    """
+
+
+class S3BrowserApp(App):
+    TITLE = "S3 Commander"
+    CSS = """
+    #panels { height: 1fr; }
+    """
+
+    BINDINGS = [
+        Binding("tab", "switch_panel", "Switch", priority=True),
+        Binding("backspace", "go_up", "Up", show=False),
+        Binding("space,insert", "mark", "Mark", show=False),
+        Binding("ctrl+a", "mark_all", "Mark all", show=False),
+        Binding("f5,c", "copy", "Copy"),
+        Binding("f6,m", "move", "Move"),
+        Binding("f7,n", "mkdir", "Mkdir"),
+        Binding("f8,d,delete", "delete", "Delete"),
+        Binding("/,ctrl+f", "search", "Search"),
+        Binding("f2,s", "toggle_source", "Local⇄S3"),
+        Binding("g", "goto", "Goto"),
+        Binding("ctrl+r,r", "refresh", "Refresh"),
+        Binding("escape", "escape", "Exit search", show=False),
+        Binding("f10,q", "quit_app", "Quit"),
+    ]
+
+    def __init__(self, left: str = ".", right: str = "s3://", profile: str | None = None,
+                 region: str | None = None, endpoint_url: str | None = None) -> None:
+        super().__init__()
+        self.local = LocalBackend()
+        self._s3: S3Backend | None = None
+        self._s3_args = dict(profile=profile, region=region, endpoint_url=endpoint_url)
+        self._initial = (left, right)
+        self.busy = False
+        self._last_progress = 0.0
+
+    # ------------------------------------------------------------ backends
+
+    @property
+    def s3(self) -> S3Backend:
+        if self._s3 is None:
+            self._s3 = S3Backend(**self._s3_args)
+        return self._s3
+
+    def backend_for(self, kind: str) -> Backend:
+        return self.s3 if kind == "s3" else self.local
+
+    def _make_panel(self, loc: str, id: str) -> FilePanel:
+        kind, path = parse_location(loc)
+        try:
+            backend = self.backend_for(kind)
+        except Exception as exc:  # noqa: BLE001 - e.g. unknown profile
+            self._startup_error = f"S3 unavailable: {exc}"
+            backend, path = self.local, os.getcwd()
+        return FilePanel(backend, path, id=id)
+
+    # ------------------------------------------------------------ layout
+
+    def compose(self) -> ComposeResult:
+        self._startup_error = None
+        with Horizontal(id="panels"):
+            yield self._make_panel(self._initial[0], "left")
+            yield self._make_panel(self._initial[1], "right")
+        yield StatusBar("Tab: switch panel · Enter: open · Backspace: up · Space: mark", id="status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.set_active(self.query_one("#left", FilePanel))
+        if self._startup_error:
+            self.show_error(self._startup_error)
+
+    @property
+    def active(self) -> FilePanel:
+        return self._active
+
+    @property
+    def other(self) -> FilePanel:
+        return self.query_one("#right" if self._active.id == "left" else "#left", FilePanel)
+
+    def set_active(self, panel: FilePanel) -> None:
+        self._active = panel
+        for p in self.query(FilePanel):
+            p.set_class(p is panel, "active")
+        panel.table.focus()
+
+    @on(DataTable.RowSelected)
+    def _row_selected(self, event: DataTable.RowSelected) -> None:
+        panel = event.data_table.parent
+        if isinstance(panel, FilePanel):
+            panel.open_current()
+
+    def on_descendant_focus(self, event) -> None:
+        widget = event.widget
+        if isinstance(widget, DataTable) and isinstance(widget.parent, FilePanel):
+            if widget.parent is not getattr(self, "_active", None):
+                self.set_active(widget.parent)
+
+    # ------------------------------------------------------------ status
+
+    def show_status(self, msg: str) -> None:
+        bar = self.query_one("#status", StatusBar)
+        bar.remove_class("error")
+        bar.update(Text(msg))
+
+    def show_error(self, msg: str) -> None:
+        bar = self.query_one("#status", StatusBar)
+        bar.add_class("error")
+        bar.update(Text(msg))
+        self.notify(msg, severity="error", timeout=6, markup=False)
+
+    # ------------------------------------------------------------ actions
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        # while a dialog is open, the panel shortcuts (c, d, q, …) must not fire
+        if len(self.screen_stack) > 1 and action not in ("quit", "command_palette"):
+            return False
+        return True
+
+    def action_quit_app(self) -> None:
+        self.exit()
+
+    def action_switch_panel(self) -> None:
+        self.set_active(self.other)
+
+    def action_go_up(self) -> None:
+        self.active.go_up()
+
+    def action_mark(self) -> None:
+        self.active.toggle_mark()
+
+    def action_mark_all(self) -> None:
+        self.active.mark_all()
+
+    def action_refresh(self) -> None:
+        self.active.reload()
+        self.other.reload()
+
+    def action_escape(self) -> None:
+        if self.active.search:
+            self.active.load(self.active.search[1])
+        elif self.active.marked:
+            self.active.marked.clear()
+            self.active.reload()
+
+    def action_toggle_source(self) -> None:
+        panel = self.active
+        target = "local" if panel.backend.kind == "s3" else "s3"
+        try:
+            panel.set_backend(self.backend_for(target))
+        except Exception as exc:  # noqa: BLE001
+            self.show_error(f"S3 unavailable: {exc}")
+
+    def action_goto(self) -> None:
+        def done(value: str | None) -> None:
+            if not value:
+                return
+            kind, path = parse_location(value)
+            try:
+                backend = self.backend_for(kind)
+            except Exception as exc:  # noqa: BLE001
+                self.show_error(f"S3 unavailable: {exc}")
+                return
+            if backend is self.active.backend:
+                self.active.load(path)
+            else:
+                self.active.set_backend(backend, path)
+
+        current = self.active.backend.display(self.active.location)
+        if current.startswith("~"):
+            current = os.path.expanduser(current)
+        self.push_screen(InputDialog("Go to (local path or s3://bucket/prefix)", value=current), done)
+
+    def action_mkdir(self) -> None:
+        panel = self.active
+        base = panel.location
+        at_root = panel.backend.kind == "s3" and base == ""
+        title = "New bucket name" if at_root else f"New folder in {panel.backend.display(base)}"
+
+        def done(name: str | None) -> None:
+            if not name:
+                return
+            if "/" in name.strip("/") and at_root:
+                self.show_error("Invalid bucket name")
+                return
+            self._run_mkdir(panel, base, name)
+
+        self.push_screen(InputDialog(title, placeholder="name"), done)
+
+    @work(thread=True, group="op")
+    def _run_mkdir(self, panel: FilePanel, base: str, name: str) -> None:
+        try:
+            new = panel.backend.mkdir(base, name)
+        except Exception as exc:  # noqa: BLE001
+            self.call_from_thread(self.show_error, f"mkdir failed: {exc}")
+            return
+        self.call_from_thread(self.show_status, f"Created {panel.backend.display(new)}")
+        self.call_from_thread(panel.load, base, new)
+
+    def action_delete(self) -> None:
+        panel = self.active
+        entries = panel.selection()
+        if not entries:
+            return
+        if any(e.is_bucket for e in entries):
+            self.show_error("Deleting buckets is not supported")
+            return
+        names = ", ".join(e.display for e in entries[:5]) + (" …" if len(entries) > 5 else "")
+        has_dir = any(e.is_dir for e in entries)
+        body = names + ("\n\nFolders are deleted recursively!" if has_dir else "")
+
+        def done(ok: bool | None) -> None:
+            if ok:
+                self._run_delete(panel, entries)
+
+        self.push_screen(ConfirmDialog(f"Delete {len(entries)} item(s)?", body), done)
+
+    @work(thread=True, group="op")
+    def _run_delete(self, panel: FilePanel, entries: list[Entry]) -> None:
+        if not self._begin():
+            return
+        try:
+            for i, e in enumerate(entries, 1):
+                self.call_from_thread(self.show_status, f"Deleting {i}/{len(entries)}: {e.display}")
+                panel.backend.delete(e)
+        except Exception as exc:  # noqa: BLE001
+            self.call_from_thread(self.show_error, f"Delete failed: {exc}")
+        else:
+            self.call_from_thread(self.show_status, f"Deleted {len(entries)} item(s)")
+        finally:
+            self._end(panel)
+
+    def action_copy(self) -> None:
+        self._transfer(move=False)
+
+    def action_move(self) -> None:
+        self._transfer(move=True)
+
+    def _transfer(self, move: bool) -> None:
+        src, dst = self.active, self.other
+        entries = src.selection()
+        if not entries:
+            return
+        verb = "Move" if move else "Copy"
+        if src.backend.kind == "local" and dst.backend.kind == "s3":
+            verb += " (upload)"
+        elif src.backend.kind == "s3" and dst.backend.kind == "local":
+            verb += " (download)"
+        names = ", ".join(e.display for e in entries[:5]) + (" …" if len(entries) > 5 else "")
+        body = f"{names}\n\n→ {dst.backend.display(dst.location)}"
+
+        def done(ok: bool | None) -> None:
+            if ok:
+                self._run_transfer(src, entries, dst, move)
+
+        self.push_screen(ConfirmDialog(f"{verb} {len(entries)} item(s)?", body), done)
+
+    @work(thread=True, group="op")
+    def _run_transfer(self, src: FilePanel, entries: list[Entry], dst: FilePanel, move: bool) -> None:
+        if not self._begin():
+            return
+        verb = "Moving" if move else "Copying"
+        start = time.monotonic()
+
+        def progress(done: int, total: int, label: str) -> None:
+            now = time.monotonic()
+            if now - self._last_progress < 0.1 and done < total:
+                return
+            self._last_progress = now
+            pct = min(100, done * 100 // total)
+            bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
+            self.call_from_thread(
+                self.show_status, f"{verb} {bar} {pct:3d}% {human_size(done)}/{human_size(total)}  {label}"
+            )
+
+        try:
+            fn = move_entries if move else copy_entries
+            n = fn(src.backend, entries, dst.backend, dst.location, progress)
+        except Exception as exc:  # noqa: BLE001
+            self.call_from_thread(self.show_error, f"{verb} failed: {exc}")
+        else:
+            secs = time.monotonic() - start
+            self.call_from_thread(self.show_status, f"{'Moved' if move else 'Copied'} {n} file(s) in {secs:.1f}s")
+        finally:
+            src.marked.clear()
+            self._end(src, dst)
+
+    def _begin(self) -> bool:
+        if self.busy:
+            self.call_from_thread(self.show_error, "Another operation is running")
+            return False
+        self.busy = True
+        return True
+
+    def _end(self, *_panels: FilePanel) -> None:
+        self.busy = False
+        # both panels may show the affected location, so refresh both
+        for p in self.query(FilePanel):
+            self.call_from_thread(p.reload)
+
+    def action_search(self) -> None:
+        panel = self.active
+
+        def done(pattern: str | None) -> None:
+            if pattern:
+                panel.run_search(pattern, panel.location)
+
+        where = panel.backend.display(panel.location)
+        self.push_screen(
+            InputDialog(f"Search recursively in {where}", placeholder="substring or glob (*.log)"), done
+        )
