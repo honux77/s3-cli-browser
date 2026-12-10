@@ -8,16 +8,19 @@ from datetime import datetime
 
 from rich.text import Text
 from textual import on, work
+from textual.worker import get_current_worker
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Footer, Label, Static
+from textual.widgets import DataTable, Footer, Label, ProgressBar, Static
 
 from .backends import Backend, Entry, LocalBackend, S3Backend
-from .dialogs import ConfirmDialog, InputDialog
+from .bookmarks import Bookmarks
+from .dialogs import ConfirmDialog, GoDialog, InputDialog
 from .transfer import copy_entries, move_entries
 
 SEARCH_LIMIT = 5000
+LOADING_BAR_DELAY = 0.15  # seconds; fast local listings finish before the bar would flicker
 
 
 def human_size(n: int | None) -> str:
@@ -49,6 +52,18 @@ def parse_location(loc: str) -> tuple[str, str]:
     return "local", os.path.abspath(os.path.expanduser(loc))
 
 
+def location_of(backend: Backend, path: str) -> str:
+    """Canonical location string for a backend path (inverse of parse_location)."""
+    return "s3://" + path if backend.kind == "s3" else path
+
+
+def display_location(loc: str) -> str:
+    if loc.startswith("s3://"):
+        return loc
+    home = os.path.expanduser("~")
+    return "~" + loc[len(home):] if loc == home or loc.startswith(home + os.sep) else loc
+
+
 UP = Entry(name="..", path="", is_dir=True)
 
 
@@ -60,6 +75,10 @@ class FilePanel(Vertical):
     FilePanel.active > .path { background: $accent 40%; }
     FilePanel > DataTable { height: 1fr; }
     FilePanel > .info { width: 1fr; color: $text-muted; padding: 0 1; }
+    FilePanel > ProgressBar { display: none; height: 1; width: 1fr; padding: 0 1; }
+    FilePanel > ProgressBar Bar { width: 1fr; }
+    FilePanel.loading > ProgressBar { display: block; }
+    FilePanel.loading > .info { display: none; }
     """
 
     def __init__(self, backend: Backend, path: str, *, id: str) -> None:
@@ -70,6 +89,8 @@ class FilePanel(Vertical):
         self.marked: set[str] = set()
         self.search: tuple[str, str] | None = None  # (pattern, base path)
         self.last_paths: dict[str, str] = {backend.kind: path}
+        self.loading_since: float | None = None
+        self._loading_timer = None
 
     def compose(self) -> ComposeResult:
         yield Label("", classes="path")
@@ -79,6 +100,7 @@ class FilePanel(Vertical):
         table.add_column("Modified", key="mtime", width=16)
         yield table
         yield Label("", classes="info")
+        yield ProgressBar(total=None, show_eta=False, show_percentage=False)
 
     def on_mount(self) -> None:
         self.reload()
@@ -105,6 +127,18 @@ class FilePanel(Vertical):
 
     # ------------------------------------------------------------ loading
 
+    def set_loading(self, on: bool) -> None:
+        """Show an animated bar in place of the info line while a listing/search is running."""
+        if self._loading_timer is not None:
+            self._loading_timer.stop()
+            self._loading_timer = None
+        if on:
+            self.loading_since = time.monotonic()
+            self._loading_timer = self.set_timer(LOADING_BAR_DELAY, lambda: self.add_class("loading"))
+        else:
+            self.loading_since = None
+            self.remove_class("loading")
+
     def reload(self, focus_name: str | None = None) -> None:
         if focus_name is None and self.entries and self.table.row_count:
             cur = self.current()
@@ -117,6 +151,7 @@ class FilePanel(Vertical):
     def load(self, path: str, focus_path: str | None = None) -> None:
         self.search = None
         self._set_path_label(self.backend.display(path) + "  (loading…)")
+        self.set_loading(True)
         self._load_worker(path, focus_path)
 
     @work(thread=True, exclusive=True, group="load")
@@ -124,27 +159,32 @@ class FilePanel(Vertical):
         try:
             entries = self.backend.list(path)
         except Exception as exc:  # noqa: BLE001
-            self.app.call_from_thread(self._load_failed, path, exc)
+            if not get_current_worker().is_cancelled:
+                self.app.call_from_thread(self._load_failed, path, exc)
             return
         entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
-        self.app.call_from_thread(self._show, path, entries, focus_path)
+        if not get_current_worker().is_cancelled:
+            self.app.call_from_thread(self._show, path, entries, focus_path)
 
     def _load_failed(self, path: str, exc: Exception) -> None:
-        self._set_path_label(self.backend.display(self.path))
+        self.set_loading(False)
+        self.relabel()
         self.app.show_error(f"Cannot open {self.backend.display(path)}: {exc}")
 
     def _show(self, path: str, entries: list[Entry], focus_path: str | None) -> None:
+        self.set_loading(False)
         if path != self.path:
             self.marked.clear()
         self.path = path
         self.last_paths[self.backend.kind] = path
         up = [UP] if self.backend.parent(path) is not None else []
         self._fill(up + entries, focus_path)
-        self._set_path_label(self.backend.display(path))
+        self.relabel()
 
     def run_search(self, pattern: str, base: str) -> None:
         self.search = (pattern, base)
         self._set_path_label(f"search '{pattern}' in {self.backend.display(base)}  (searching…)")
+        self.set_loading(True)
         self._search_worker(pattern, base)
 
     @work(thread=True, exclusive=True, group="load")
@@ -156,23 +196,24 @@ class FilePanel(Vertical):
                 if len(results) >= SEARCH_LIMIT:
                     break
         except Exception as exc:  # noqa: BLE001
-            self.app.call_from_thread(self._search_failed, exc)
+            if not get_current_worker().is_cancelled:
+                self.app.call_from_thread(self._search_failed, exc)
             return
         results.sort(key=lambda e: (not e.is_dir, e.display.lower()))
-        self.app.call_from_thread(self._show_search, pattern, base, results)
+        if not get_current_worker().is_cancelled:
+            self.app.call_from_thread(self._show_search, pattern, base, results)
 
     def _search_failed(self, exc: Exception) -> None:
+        self.set_loading(False)
         self.search = None
-        self._set_path_label(self.backend.display(self.path))
+        self.relabel()
         self.app.show_error(f"Search failed: {exc}")
 
     def _show_search(self, pattern: str, base: str, results: list[Entry]) -> None:
+        self.set_loading(False)
         self.marked.clear()
         self._fill([UP] + results, None)
-        more = "+" if len(results) >= SEARCH_LIMIT else ""
-        self._set_path_label(
-            f"search '{pattern}' in {self.backend.display(base)}  — {len(results)}{more} found (Esc to exit)"
-        )
+        self.relabel()
 
     # ------------------------------------------------------------ rendering
 
@@ -211,11 +252,48 @@ class FilePanel(Vertical):
         self.table.update_cell(key, "size", size)
         self.table.update_cell(key, "mtime", mtime)
 
-    def _set_path_label(self, text: str) -> None:
+    def _set_path_label(self, text: str, starred: bool = False) -> None:
         tag = "S3" if self.backend.kind == "s3" else "LOCAL"
         label = Text(f" {tag} ", style="bold reverse")
+        if starred:
+            label.append(" ★", style="bold yellow")
         label.append(" " + text)
         self.query_one(".path", Label).update(label)
+
+    def relabel(self) -> None:
+        """Redraw the path label from the current state (path, search, bookmark star)."""
+        if self.search:
+            pattern, base = self.search
+            n = len(self.entries) - 1
+            more = "+" if n >= SEARCH_LIMIT else ""
+            self._set_path_label(
+                f"search '{pattern}' in {self.backend.display(base)}  — {n}{more} found (Esc to exit)"
+            )
+            return
+        bookmarks = getattr(self.app, "bookmarks", None)
+        starred = bookmarks is not None and location_of(self.backend, self.path) in bookmarks
+        self._set_path_label(self.backend.display(self.path), starred)
+
+    # ------------------------------------------------------------ swapping
+
+    _STATE = ("backend", "path", "entries", "marked", "search", "last_paths")
+
+    def take_state(self) -> dict:
+        self.workers.cancel_group(self, "load")  # late results would land in the wrong panel
+        state = {k: getattr(self, k) for k in self._STATE}
+        cur = self.current()
+        state["focus"] = cur.path if cur else None
+        state["row"] = self.table.cursor_row
+        return state
+
+    def put_state(self, state: dict) -> None:
+        self.set_loading(False)  # take_state cancelled any running load
+        for k in self._STATE:
+            setattr(self, k, state[k])
+        self._fill(self.entries, state["focus"])
+        if state["focus"] in (None, "") and 0 <= state["row"] < len(self.entries):
+            self.table.move_cursor(row=state["row"])  # e.g. cursor was on ".."
+        self.relabel()
 
     def _update_info(self) -> None:
         files = [e for e in self.entries if e is not UP]
@@ -317,19 +395,22 @@ class CommanderApp(App):
         Binding("f8,d,delete", "delete", "Delete"),
         Binding("/,ctrl+f", "search", "Search"),
         Binding("f2,s", "toggle_source", "Local⇄S3"),
-        Binding("g", "goto", "Goto"),
+        Binding("g", "goto", "Go"),
+        Binding("b", "bookmark", "Bookmark"),
+        Binding("ctrl+u", "swap_panels", "Swap", show=False),
         Binding("ctrl+r,r", "refresh", "Refresh"),
         Binding("escape", "escape", "Exit search", show=False),
         Binding("f10,q", "quit_app", "Quit"),
     ]
 
-    def __init__(self, left: str = ".", right: str = "s3://", profile: str | None = None,
+    def __init__(self, left: str = ".", right: str | None = None, profile: str | None = None,
                  region: str | None = None, endpoint_url: str | None = None) -> None:
         super().__init__()
         self.local = LocalBackend()
         self._s3: S3Backend | None = None
         self._s3_args = dict(profile=profile, region=region, endpoint_url=endpoint_url)
-        self._initial = (left, right)
+        self._initial = (left, left if right is None else right)
+        self.bookmarks = Bookmarks()
         self.busy = False
         self._last_progress = 0.0
 
@@ -367,6 +448,8 @@ class CommanderApp(App):
         self.set_active(self.query_one("#left", FilePanel))
         if self._startup_error:
             self.show_error(self._startup_error)
+        elif self.bookmarks.load_error:
+            self.show_error(self.bookmarks.load_error)
 
     @property
     def active(self) -> FilePanel:
@@ -449,25 +532,66 @@ class CommanderApp(App):
         except Exception as exc:  # noqa: BLE001
             self.show_error(f"S3 unavailable: {exc}")
 
-    def action_goto(self) -> None:
-        def done(value: str | None) -> None:
-            if not value:
-                return
-            kind, path = parse_location(value)
-            try:
-                backend = self.backend_for(kind)
-            except Exception as exc:  # noqa: BLE001
-                self.show_error(f"S3 unavailable: {exc}")
-                return
-            if backend is self.active.backend:
-                self.active.load(path)
-            else:
-                self.active.set_backend(backend, path)
+    def go_to(self, loc: str, panel: FilePanel | None = None) -> None:
+        panel = panel or self.active
+        kind, path = parse_location(loc)
+        try:
+            backend = self.backend_for(kind)
+        except Exception as exc:  # noqa: BLE001
+            self.show_error(f"S3 unavailable: {exc}")
+            return
+        if backend is panel.backend:
+            panel.load(path)
+        else:
+            panel.set_backend(backend, path)
 
-        current = self.active.backend.display(self.active.location)
-        if current.startswith("~"):
-            current = os.path.expanduser(current)
-        self.push_screen(InputDialog("Go to (local path or s3://bucket/prefix)", value=current), done)
+    def action_goto(self) -> None:
+        panel = self.active
+
+        def done(value: str | None) -> None:
+            if value:
+                self.go_to(value, panel)
+
+        current = panel.backend.display(panel.location)
+        self.push_screen(GoDialog(self.bookmarks, display_location, current), done)
+
+    def action_bookmark(self) -> None:
+        """Toggle bookmarks for the marked folders, the folder under the cursor, or the current folder."""
+        panel = self.active
+        if panel.marked:
+            paths = [e.path for e in panel.entries if e.path in panel.marked and e.is_dir]
+            if not paths:
+                self.show_error("Only folders can be bookmarked")
+                return
+        else:
+            cur = panel.current()
+            paths = [cur.path if cur is not None and cur is not UP and cur.is_dir else panel.location]
+        locs = [location_of(panel.backend, p) for p in paths]
+        try:
+            if all(loc in self.bookmarks for loc in locs):
+                for loc in locs:
+                    self.bookmarks.remove(loc)
+                verb = "Removed bookmark"
+            else:
+                for loc in locs:
+                    self.bookmarks.add(loc)
+                verb = "Bookmarked"
+        except OSError as exc:
+            self.show_error(f"Cannot save bookmarks: {exc}")
+            return
+        what = display_location(locs[0]) if len(locs) == 1 else f"{len(locs)} folders"
+        self.show_status(f"{verb} {what}  (g to open bookmarks)")
+        for p in self.query(FilePanel):
+            p.relabel()
+
+    def action_swap_panels(self) -> None:
+        left, right = self.query_one("#left", FilePanel), self.query_one("#right", FilePanel)
+        was_left = self.active is left
+        ls, rs = left.take_state(), right.take_state()
+        left.put_state(rs)
+        right.put_state(ls)
+        # focus follows the content that was active
+        self.set_active(right if was_left else left)
 
     def action_mkdir(self) -> None:
         panel = self.active

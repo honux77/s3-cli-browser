@@ -7,8 +7,9 @@ Norton/Midnight Commander 스타일의 두 창 TUI로 로컬 파일시스템과 
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-.venv/bin/hc                          # 왼쪽: 현재 디렉터리, 오른쪽: S3 버킷 목록
-.venv/bin/hc ~/Downloads s3://my-bucket/logs/
+.venv/bin/hc                          # 양쪽 모두 명령을 실행한 디렉터리
+.venv/bin/hc ~/Downloads               # 양쪽 모두 ~/Downloads
+.venv/bin/hc . s3://my-bucket/logs/   # 왼쪽 현재 디렉터리, 오른쪽 S3 (S3 버킷 목록은 s3://)
 .venv/bin/hc --profile prod --region ap-northeast-2
 .venv/bin/hc --endpoint-url http://localhost:9000   # MinIO / LocalStack 등
 ```
@@ -29,7 +30,9 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 | `/` `Ctrl+F` | 현재 위치 아래 재귀 검색 (부분 문자열 또는 `*.log` 같은 glob) |
 | `Esc` | 검색 결과 / 마킹 해제 |
 | `F2` `s` | 현재 패널을 로컬 ⇄ S3 전환 |
-| `g` | 경로 이동 (`/path` 또는 `s3://bucket/prefix`) |
+| `g` | 이동 창: 경로 입력(`/path`, `s3://bucket/prefix`) 또는 즐겨찾기 선택 — 입력하면 필터링, `↑↓` 선택, `Enter` 이동, `Ctrl+R` 즐겨찾기 삭제 |
+| `b` | 즐겨찾기 추가/해제 (마킹된 폴더 → 커서 위치 폴더 → 현재 폴더 순) |
+| `Ctrl+U` | 왼쪽/오른쪽 패널 내용 맞바꾸기 (경로·마킹·커서 유지) |
 | `Ctrl+R` `r` | 새로고침 |
 | `F10` `q` | 종료 |
 
@@ -48,6 +51,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 - 버킷 삭제·버킷 통째 복사는 지원하지 않습니다(버킷 안으로 들어가서 작업).
 - 폴더를 자기 자신 안으로, 혹은 같은 위치로 복사/이동하는 것은 거부합니다(이동 시 원본 유실 방지).
 - 같은 이름이 있으면 덮어씁니다. S3 간 복사는 같은 프로필/계정 내에서만 동작합니다.
+- 즐겨찾기는 `~/.config/honux-commander/bookmarks.json`에 저장됩니다(`XDG_CONFIG_HOME` 또는 `HC_CONFIG_DIR`로 위치 변경). 즐겨찾기된 폴더는 경로 표시줄에 ★가 붙습니다.
 - 검색 결과는 최대 5,000개까지 표시합니다. S3 검색은 해당 prefix 아래를 전부 나열하므로 큰 버킷에선 느릴 수 있습니다.
 
 ## 테스트
@@ -77,14 +81,21 @@ pipx install git+https://github.com/honux77/s3-cli-browser.git@v0.1.1
 # 또는 Release에 첨부된 wheel: pipx install honux_commander-0.1.1-py3-none-any.whl
 ```
 
-### 단일 실행파일 (Python 없이 실행)
+### 빌드 스크립트
+
+`.venv`가 없으면 만들고 필요한 의존성을 설치한 뒤 테스트를 돌리고 빌드합니다.
 
 ```bash
-.venv/bin/pip install -e '.[binary]'
-.venv/bin/python scripts/build_binary.py            # → dist-bin/hc (단일 파일, 약 37MB)
-.venv/bin/python scripts/build_binary.py --onedir   # → dist-bin/hc/hc (폴더, 시작이 더 빠름)
-cp dist-bin/hc ~/.local/bin/                         # PATH에 있는 아무 곳
+scripts/build-package.sh             # 파이썬 패키지 → dist/ (wheel + sdist, twine 검사)
+scripts/build-binary.sh              # 실행파일 → dist-bin/hc/hc (폴더 형태, 약 30MB, 0.1초 내 시작)
+scripts/build-binary.sh --onefile    # 실행파일 → dist-bin/hc (단일 파일, 약 17MB, 시작에 약 2초)
+scripts/build-binary.sh --install    # 빌드 후 설치: ~/.local/lib/honux-commander + ~/.local/bin/hc 링크
 ```
+
+단일 파일은 실행할 때마다 임시 폴더에 압축을 풀기 때문에 macOS에서 시작이 약 2초 느립니다. 평소에는 폴더 형태를 쓰고,
+파일 하나로 옮겨야 할 때만 `--onefile`을 쓰세요. AWS 서비스 정의는 S3와 인증에 필요한 것만 넣어 크기를 줄였습니다.
+
+`build-package.sh`는 버전과 태그를 건드리지 않습니다. 버전을 올려 배포할 때는 위의 `scripts/release.py`를 씁니다.
 
 PyInstaller는 크로스 컴파일을 하지 않으므로 현재 OS/아키텍처용으로만 만들어집니다(예: macOS arm64).
 빌드 후 `hc --version`으로 자동 확인합니다.
