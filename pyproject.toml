@@ -17,6 +17,7 @@ Homepage = "https://github.com/honux77/s3-cli-browser"
 
 [project.optional-dependencies]
 dev = ["pytest", "moto[s3]>=5", "build", "twine"]
+binary = ["pyinstaller>=6"]
 
 [project.scripts]
 hc = "honux_commander.__main__:main"

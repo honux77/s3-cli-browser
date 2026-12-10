@@ -77,5 +77,17 @@ pipx install git+https://github.com/honux77/s3-cli-browser.git@v0.1.1
 # 또는 Release에 첨부된 wheel: pipx install honux_commander-0.1.1-py3-none-any.whl
 ```
 
+### 단일 실행파일 (Python 없이 실행)
+
+```bash
+.venv/bin/pip install -e '.[binary]'
+.venv/bin/python scripts/build_binary.py            # → dist-bin/hc (단일 파일, 약 37MB)
+.venv/bin/python scripts/build_binary.py --onedir   # → dist-bin/hc/hc (폴더, 시작이 더 빠름)
+cp dist-bin/hc ~/.local/bin/                         # PATH에 있는 아무 곳
+```
+
+PyInstaller는 크로스 컴파일을 하지 않으므로 현재 OS/아키텍처용으로만 만들어집니다(예: macOS arm64).
+빌드 후 `hc --version`으로 자동 확인합니다.
+
 PyPI 업로드는 선택 사항입니다. PyPI에서 trusted publisher(워크플로 `release.yml`, environment `pypi`)를 등록하고
 저장소 변수 `PUBLISH_PYPI=true`를 설정하면 같은 워크플로에서 업로드합니다.
