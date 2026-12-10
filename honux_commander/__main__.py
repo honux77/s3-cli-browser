@@ -4,7 +4,7 @@ from . import __version__
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(prog="s3b", description="Two-panel S3 / local file commander")
+    ap = argparse.ArgumentParser(prog="hc", description="Two-panel S3 / local file commander")
     ap.add_argument("left", nargs="?", default=".", help="left panel: local path or s3://bucket/prefix (default: .)")
     ap.add_argument("right", nargs="?", default="s3://", help="right panel (default: s3:// bucket list)")
     ap.add_argument("--profile", help="AWS profile name")
@@ -13,9 +13,9 @@ def main() -> None:
     ap.add_argument("--version", action="version", version=__version__)
     args = ap.parse_args()
 
-    from .app import S3BrowserApp
+    from .app import CommanderApp
 
-    S3BrowserApp(args.left, args.right, profile=args.profile, region=args.region,
+    CommanderApp(args.left, args.right, profile=args.profile, region=args.region,
                  endpoint_url=args.endpoint_url).run()
 
 

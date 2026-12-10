@@ -1,4 +1,4 @@
-# s3-cli-browser (S3 Commander)
+# Honux Commander (`hc`)
 
 Norton/Midnight Commander 스타일의 두 창 TUI로 로컬 파일시스템과 S3를 탐색합니다.
 각 패널은 독립적으로 **로컬** 또는 **S3**를 보여줄 수 있어 업로드/다운로드/S3 간 복사가 모두 같은 키로 동작합니다.
@@ -7,10 +7,10 @@ Norton/Midnight Commander 스타일의 두 창 TUI로 로컬 파일시스템과 
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-.venv/bin/s3b                          # 왼쪽: 현재 디렉터리, 오른쪽: S3 버킷 목록
-.venv/bin/s3b ~/Downloads s3://my-bucket/logs/
-.venv/bin/s3b --profile prod --region ap-northeast-2
-.venv/bin/s3b --endpoint-url http://localhost:9000   # MinIO / LocalStack 등
+.venv/bin/hc                          # 왼쪽: 현재 디렉터리, 오른쪽: S3 버킷 목록
+.venv/bin/hc ~/Downloads s3://my-bucket/logs/
+.venv/bin/hc --profile prod --region ap-northeast-2
+.venv/bin/hc --endpoint-url http://localhost:9000   # MinIO / LocalStack 등
 ```
 
 인증은 boto3 기본 체인(`~/.aws/credentials`, 환경변수, SSO 등)을 그대로 사용합니다.
@@ -38,10 +38,10 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
 ## 구조
 
-- `s3browser/backends.py` — `LocalBackend` / `S3Backend` 공통 인터페이스 (list, mkdir, delete, search, walk)
-- `s3browser/transfer.py` — 백엔드 조합별 복사/이동 (boto3 managed transfer로 멀티파트·진행률 지원)
-- `s3browser/app.py` — Textual 기반 두 창 UI, 모든 I/O는 스레드 워커에서 실행
-- `s3browser/dialogs.py` — 입력/확인 모달
+- `honux_commander/backends.py` — `LocalBackend` / `S3Backend` 공통 인터페이스 (list, mkdir, delete, search, walk)
+- `honux_commander/transfer.py` — 백엔드 조합별 복사/이동 (boto3 managed transfer로 멀티파트·진행률 지원)
+- `honux_commander/app.py` — Textual 기반 두 창 UI, 모든 I/O는 스레드 워커에서 실행
+- `honux_commander/dialogs.py` — 입력/확인 모달
 
 ## 안전장치 & 제약
 
@@ -55,3 +55,27 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 ```bash
 .venv/bin/pytest      # moto로 S3를 모킹, UI는 Textual Pilot으로 헤드리스 테스트
 ```
+
+## 배포
+
+버전은 `honux_commander/__init__.py`의 `__version__` 한 곳에서만 관리합니다.
+
+```bash
+.venv/bin/python scripts/release.py patch --dry-run   # 계획만 출력
+.venv/bin/python scripts/release.py patch             # 테스트 → 버전 올림 → dist/ 빌드 → 커밋 + v태그
+git push origin HEAD v0.1.1                           # 또는 위 명령에 --push
+```
+
+`major` / `minor` / `patch` 또는 `1.2.3` 처럼 직접 지정할 수 있습니다. `CHANGELOG.md`의 `## [Unreleased]` 아래 항목은 새 버전 제목 아래로 옮겨집니다.
+main 브랜치, 깨끗한 작업 트리에서만 동작합니다.
+
+`v*` 태그가 푸시되면 GitHub Actions(`.github/workflows/release.yml`)가 태그와 패키지 버전 일치 확인 → 테스트 → 빌드 후
+wheel/sdist를 첨부한 GitHub Release를 만듭니다. 사용자는 이렇게 설치합니다.
+
+```bash
+pipx install git+https://github.com/honux77/s3-cli-browser.git@v0.1.1
+# 또는 Release에 첨부된 wheel: pipx install honux_commander-0.1.1-py3-none-any.whl
+```
+
+PyPI 업로드는 선택 사항입니다. PyPI에서 trusted publisher(워크플로 `release.yml`, environment `pypi`)를 등록하고
+저장소 변수 `PUBLISH_PYPI=true`를 설정하면 같은 워크플로에서 업로드합니다.

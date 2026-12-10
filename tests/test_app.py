@@ -5,8 +5,8 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from s3browser.app import S3BrowserApp
-from s3browser.backends import S3Backend
+from honux_commander.app import CommanderApp
+from honux_commander.backends import S3Backend
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ def test_commander_flow(env):
     tmp, client = env
 
     async def run():
-        app = S3BrowserApp(str(tmp), "s3://bkt/")
+        app = CommanderApp(str(tmp), "s3://bkt/")
         app._s3 = S3Backend(client=client)
         async with app.run_test(size=(140, 40)) as pilot:
             left, right = app.query_one("#left"), app.query_one("#right")

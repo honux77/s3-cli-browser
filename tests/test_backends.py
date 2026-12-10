@@ -4,8 +4,8 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from s3browser.backends import Entry, LocalBackend, S3Backend
-from s3browser.transfer import TransferError, copy_entries, move_entries
+from honux_commander.backends import Entry, LocalBackend, S3Backend
+from honux_commander.transfer import TransferError, copy_entries, move_entries
 
 
 @pytest.fixture

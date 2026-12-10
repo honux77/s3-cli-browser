@@ -300,8 +300,8 @@ class StatusBar(Static):
     """
 
 
-class S3BrowserApp(App):
-    TITLE = "S3 Commander"
+class CommanderApp(App):
+    TITLE = "Honux Commander"
     CSS = """
     #panels { height: 1fr; }
     """
