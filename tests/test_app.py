@@ -90,3 +90,33 @@ def test_commander_flow(env):
             await settle(pilot, app, lambda: right.backend.kind == "local" and right.entries)
 
     asyncio.run(run())
+
+
+def test_rename(env):
+    tmp, client = env
+
+    async def run():
+        app = CommanderApp(str(tmp), "s3://bkt/")
+        app._s3 = S3Backend(client=client)
+        async with app.run_test(size=(140, 40)) as pilot:
+            left, right = app.query_one("#left"), app.query_one("#right")
+            await settle(pilot, app, lambda: "hello.txt" in names(left) and "dir" in names(right))
+
+            # stem is pre-selected: typing replaces "hello" and keeps ".txt"
+            left.table.move_cursor(row=names(left).index("hello.txt"))
+            await pilot.press("e")
+            await pilot.press(*"bye", "enter")
+            await settle(pilot, app, lambda: "bye.txt" in names(left))
+            assert (tmp / "bye.txt").read_text() == "hi"
+            assert left.current().name == "bye.txt"
+
+            # rename an S3 folder
+            await pilot.press("tab")
+            right.table.move_cursor(row=names(right).index("dir"))
+            await pilot.press("e")  # a folder name is fully pre-selected
+            await pilot.press(*"folder", "enter")
+            await settle(pilot, app, lambda: "folder" in names(right))
+            assert client.get_object(Bucket="bkt", Key="folder/remote.txt")["Body"].read() == b"remote"
+            assert "dir" not in names(right)
+
+    asyncio.run(run())

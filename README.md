@@ -7,8 +7,9 @@ Norton/Midnight Commander 스타일의 두 창 TUI로 로컬 파일시스템과 
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-.venv/bin/hc                          # 양쪽 모두 명령을 실행한 디렉터리
-.venv/bin/hc ~/Downloads               # 양쪽 모두 ~/Downloads
+.venv/bin/hc                          # 지난번 종료 시 위치·활성 패널 복원 (처음이면 실행한 디렉터리)
+.venv/bin/hc --no-restore             # 복원하지 않고 실행한 디렉터리에서 시작
+.venv/bin/hc ~/Downloads               # 양쪽 모두 ~/Downloads (파일을 주면 그 파일이 있는 폴더)
 .venv/bin/hc . s3://my-bucket/logs/   # 왼쪽 현재 디렉터리, 오른쪽 S3 (S3 버킷 목록은 s3://)
 .venv/bin/hc --profile prod --region ap-northeast-2
 .venv/bin/hc --endpoint-url http://localhost:9000   # MinIO / LocalStack 등
@@ -26,6 +27,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 | `F5` `c` | 복사 → 반대 패널 (로컬→S3 업로드, S3→로컬 다운로드, S3→S3 복사) |
 | `F6` `m` | 이동 (복사 후 원본 삭제) |
 | `F7` `n` | 폴더 생성 (S3 루트에서는 버킷 생성) |
+| `Shift+F6` `e` | 이름 바꾸기 (파일·폴더 한 개, 확장자를 뺀 이름이 선택된 채로 열림) |
 | `F8` `d` `Delete` | 삭제 (폴더는 재귀 삭제, 확인창 표시) |
 | `/` `Ctrl+F` | 현재 위치 아래 재귀 검색 (부분 문자열 또는 `*.log` 같은 glob) |
 | `Esc` | 검색 결과 / 마킹 해제 |
@@ -41,7 +43,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
 ## 구조
 
-- `honux_commander/backends.py` — `LocalBackend` / `S3Backend` 공통 인터페이스 (list, mkdir, delete, search, walk)
+- `honux_commander/backends.py` — `LocalBackend` / `S3Backend` 공통 인터페이스 (list, mkdir, rename, delete, search, walk)
 - `honux_commander/transfer.py` — 백엔드 조합별 복사/이동 (boto3 managed transfer로 멀티파트·진행률 지원)
 - `honux_commander/app.py` — Textual 기반 두 창 UI, 모든 I/O는 스레드 워커에서 실행
 - `honux_commander/dialogs.py` — 입력/확인 모달

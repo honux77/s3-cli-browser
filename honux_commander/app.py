@@ -14,9 +14,10 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import DataTable, Footer, Label, ProgressBar, Static
 
-from .backends import Backend, Entry, LocalBackend, S3Backend
+from .backends import Backend, Entry, LocalBackend, S3Backend, safe_cwd
 from .bookmarks import Bookmarks
 from .dialogs import ConfirmDialog, GoDialog, InputDialog
+from .session import Session, existing_dir, load_session, save_session
 from .transfer import copy_entries, move_entries
 
 SEARCH_LIMIT = 5000
@@ -392,6 +393,7 @@ class CommanderApp(App):
         Binding("f5,c", "copy", "Copy"),
         Binding("f6,m", "move", "Move"),
         Binding("f7,n", "mkdir", "Mkdir"),
+        Binding("shift+f6,e", "rename", "Rename"),
         Binding("f8,d,delete", "delete", "Delete"),
         Binding("/,ctrl+f", "search", "Search"),
         Binding("f2,s", "toggle_source", "Local⇄S3"),
@@ -403,16 +405,66 @@ class CommanderApp(App):
         Binding("f10,q", "quit_app", "Quit"),
     ]
 
-    def __init__(self, left: str = ".", right: str | None = None, profile: str | None = None,
-                 region: str | None = None, endpoint_url: str | None = None) -> None:
+    def __init__(self, left: str | None = None, right: str | None = None, profile: str | None = None,
+                 region: str | None = None, endpoint_url: str | None = None,
+                 restore: bool = True) -> None:
+        """``left`` given: open it in both panels (or ``left``/``right``).
+        No ``left``: restore the panels from the last exit (if ``restore``), else the cwd."""
         super().__init__()
         self.local = LocalBackend()
         self._s3: S3Backend | None = None
         self._s3_args = dict(profile=profile, region=region, endpoint_url=endpoint_url)
-        self._initial = (left, left if right is None else right)
+        self._cwd_note: str | None = None
+        try:
+            os.getcwd()
+        except OSError:  # started from a directory that has since been deleted
+            fallback = safe_cwd()
+            os.chdir(fallback)
+            self._cwd_note = f"Current directory no longer exists — opened {self.local.display(fallback)}"
+        self._initial_active = "left"
+        self.session_saving = True
+        session = load_session() if left is None and restore else None
+        if session is not None:
+            self._initial = (self._restorable(session.left), self._restorable(session.right))
+            self._initial_active = session.active
+        else:
+            left = self._local_arg(left or ".")
+            self._initial = (left, left if right is None else self._local_arg(right))
         self.bookmarks = Bookmarks()
         self.busy = False
         self._last_progress = 0.0
+
+    @staticmethod
+    def _local_arg(loc: str) -> str:
+        """A local file argument opens the folder that contains it."""
+        if loc.startswith("s3://"):
+            return loc
+        path = os.path.abspath(os.path.expanduser(loc))
+        return os.path.dirname(path) if os.path.isfile(path) else path
+
+    @staticmethod
+    def _restorable(loc: str) -> str:
+        """A saved local folder that has since disappeared falls back to its nearest ancestor."""
+        if loc.startswith("s3://"):
+            return loc
+        return existing_dir(loc) or safe_cwd()
+
+    def save_session(self) -> None:
+        panels = {p.id: p for p in self.query(FilePanel)}
+        if set(panels) != {"left", "right"}:
+            return
+        locs = {k: location_of(p.backend, p.location) for k, p in panels.items()}
+        try:
+            active = getattr(self, "_active", None)
+            save_session(Session(locs["left"], locs["right"], active.id if active else "left"))
+        except OSError:
+            pass  # never block quitting on an unwritable config dir
+
+    def exit(self, *args, **kwargs) -> None:
+        if self.session_saving:
+            self.session_saving = False  # once
+            self.save_session()
+        super().exit(*args, **kwargs)
 
     # ------------------------------------------------------------ backends
 
@@ -431,7 +483,7 @@ class CommanderApp(App):
             backend = self.backend_for(kind)
         except Exception as exc:  # noqa: BLE001 - e.g. unknown profile
             self._startup_error = f"S3 unavailable: {exc}"
-            backend, path = self.local, os.getcwd()
+            backend, path = self.local, safe_cwd()
         return FilePanel(backend, path, id=id)
 
     # ------------------------------------------------------------ layout
@@ -445,11 +497,13 @@ class CommanderApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.set_active(self.query_one("#left", FilePanel))
+        self.set_active(self.query_one(f"#{self._initial_active}", FilePanel))
         if self._startup_error:
             self.show_error(self._startup_error)
         elif self.bookmarks.load_error:
             self.show_error(self.bookmarks.load_error)
+        elif self._cwd_note:
+            self.show_status(self._cwd_note)
 
     @property
     def active(self) -> FilePanel:
@@ -618,6 +672,56 @@ class CommanderApp(App):
             return
         self.call_from_thread(self.show_status, f"Created {panel.backend.display(new)}")
         self.call_from_thread(panel.load, base, new)
+
+    def action_rename(self) -> None:
+        panel = self.active
+        entries = panel.selection()
+        if not entries:
+            return
+        if len(entries) > 1:
+            self.show_error("Rename works on one item at a time — unmark the others (Esc)")
+            return
+        entry = entries[0]
+        if entry.is_bucket:
+            self.show_error("Renaming buckets is not supported")
+            return
+        # pre-select the stem so typing replaces the name but keeps the extension
+        stem = len(entry.name)
+        if not entry.is_dir:
+            dot = entry.name.rfind(".")
+            if dot > 0:
+                stem = dot
+
+        def done(name: str | None) -> None:
+            if name and name != entry.name:
+                self._run_rename(panel, entry, name)
+
+        self.push_screen(
+            InputDialog(f"Rename {entry.display}", placeholder="new name", value=entry.name,
+                        select=(0, stem)),
+            done,
+        )
+
+    @work(thread=True, group="op")
+    def _run_rename(self, panel: FilePanel, entry: Entry, name: str) -> None:
+        if not self._begin():
+            return
+        try:
+            if panel.backend.kind == "s3" and entry.is_dir:
+                self.call_from_thread(self.show_status, f"Renaming {entry.display} …")
+            new = panel.backend.rename(entry, name)
+        except Exception as exc:  # noqa: BLE001
+            self.call_from_thread(self.show_error, f"Rename failed: {exc}")
+            self.busy = False
+            return
+        self.busy = False
+        self.call_from_thread(self.show_status, f"Renamed {entry.name} → {name}")
+        panel.marked.discard(entry.path)
+        for p in self.query(FilePanel):
+            if p is panel and not p.search:
+                self.call_from_thread(p.load, p.path, new)
+            else:
+                self.call_from_thread(p.reload)
 
     def action_delete(self) -> None:
         panel = self.active

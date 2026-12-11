@@ -145,3 +145,22 @@ def test_loading_bar_shows_for_slow_listing(tmp_path):
             await settle(pilot, lambda: not left.has_class("loading") and left.entries)
 
     asyncio.run(run())
+
+
+def test_start_in_deleted_directory(tmp_path, monkeypatch):
+    gone = tmp_path / "a" / "b"
+    gone.mkdir(parents=True)
+    monkeypatch.chdir(gone)
+    monkeypatch.setenv("PWD", str(gone))
+    os.rmdir(gone)
+    os.rmdir(tmp_path / "a")
+
+    async def run():
+        app = CommanderApp()
+        async with app.run_test(size=(140, 40)) as pilot:
+            left, right = app.query_one("#left"), app.query_one("#right")
+            await settle(pilot, lambda: left.entries and right.entries)
+            assert os.path.realpath(left.path) == os.path.realpath(right.path) == os.path.realpath(tmp_path)
+            assert "no longer exists" in str(app.query_one("#status").render())
+
+    asyncio.run(run())

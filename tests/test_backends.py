@@ -121,3 +121,48 @@ def test_local_move(local):
     move_entries(lb, [one], lb, str(tmp / "dst"))
     assert (tmp / "dst" / "one.txt").exists()
     assert not (tmp / "src" / "one.txt").exists()
+
+
+def test_local_rename(local):
+    lb, tmp = local
+    src = tmp / "src"
+    one = find(lb.list(str(src)), "one.txt")
+    new = lb.rename(one, "uno.txt")
+    assert new == str(src / "uno.txt") and (src / "uno.txt").read_text() == "hello"
+    nested = find(lb.list(str(src)), "nested")
+    lb.rename(nested, "deep")
+    assert (src / "deep" / "two.log").read_text() == "world!"
+    blank = find(lb.list(str(src)), "blank")
+    with pytest.raises(FileExistsError):
+        lb.rename(blank, "deep")
+    for bad in ("", "..", "a/b"):
+        with pytest.raises(ValueError):
+            lb.rename(blank, bad)
+    # case-only rename
+    lb.rename(find(lb.list(str(src)), "uno.txt"), "UNO.txt")
+    assert "UNO.txt" in os.listdir(src)
+
+
+def test_s3_rename_file_and_folder(s3):
+    c = s3.client
+    a = find(s3.list("bkt/"), "a.txt")
+    assert s3.rename(a, "b.txt") == "bkt/b.txt"
+    assert names(s3.list("bkt/")) == ["b.txt", "docs/", "empty/"]
+
+    docs = find(s3.list("bkt/"), "docs")
+    assert s3.rename(docs, "manual") == "bkt/manual/"
+    keys = sorted(o["Key"] for o in c.list_objects_v2(Bucket="bkt")["Contents"])
+    assert keys == ["b.txt", "empty/", "manual/readme.md", "manual/sub/deep.log"]
+
+    empty = find(s3.list("bkt/"), "empty")
+    s3.rename(empty, "void")
+    assert names(s3.list("bkt/")) == ["b.txt", "manual/", "void/"]
+
+    # collisions: file vs folder of the same name, either way
+    b = find(s3.list("bkt/"), "b.txt")
+    with pytest.raises(FileExistsError):
+        s3.rename(b, "manual")
+    with pytest.raises(FileExistsError):
+        s3.rename(find(s3.list("bkt/"), "void"), "b.txt")
+    with pytest.raises(PermissionError):
+        s3.rename(s3.list("")[0], "other")

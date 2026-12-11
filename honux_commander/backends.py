@@ -46,6 +46,32 @@ def _matcher(pattern: str):
     return lambda name: pat in name.lower()
 
 
+def check_new_name(name: str) -> str:
+    """Validate a new basename for rename; returns it stripped or raises ValueError."""
+    name = name.strip()
+    if not name or name in (".", ".."):
+        raise ValueError("Invalid name")
+    if "/" in name or (os.sep != "/" and os.sep in name):
+        raise ValueError("Name must not contain '/'")
+    return name
+
+
+def safe_cwd() -> str:
+    """os.getcwd(), or — if the working directory was deleted — the nearest existing
+    ancestor of $PWD (falling back to the home directory)."""
+    try:
+        return os.getcwd()
+    except OSError:
+        pass
+    cand = os.environ.get("PWD") or os.path.expanduser("~")
+    while cand and not os.path.isdir(cand):
+        parent = os.path.dirname(cand.rstrip(os.sep))
+        if parent == cand:
+            break
+        cand = parent
+    return cand if cand and os.path.isdir(cand) else os.path.expanduser("~")
+
+
 class Backend:
     kind: str = ""
 
@@ -55,6 +81,7 @@ class Backend:
     def display(self, path: str) -> str: ...
     def mkdir(self, path: str, name: str) -> str: ...
     def delete(self, entry: Entry) -> None: ...
+    def rename(self, entry: Entry, new_name: str) -> str: ...
     def search(self, path: str, pattern: str) -> Iterator[Entry]: ...
     def walk(self, entry: Entry) -> Iterator[WalkItem]: ...
     def join_rel(self, path: str, rel: str) -> str: ...
@@ -69,7 +96,7 @@ class LocalBackend(Backend):
     kind = "local"
 
     def root(self) -> str:
-        return os.getcwd()
+        return safe_cwd()
 
     def list(self, path: str) -> list[Entry]:
         entries = []
@@ -109,6 +136,20 @@ class LocalBackend(Backend):
             shutil.rmtree(entry.path)
         else:
             os.remove(entry.path)
+
+    def rename(self, entry: Entry, new_name: str) -> str:
+        """Rename in place (same directory). Returns the new path."""
+        new_name = check_new_name(new_name)
+        parent = os.path.dirname(entry.path.rstrip(os.sep))
+        new = os.path.join(parent, new_name)
+        if new == entry.path:
+            return new
+        # allow case-only renames on case-insensitive filesystems (a.txt -> A.txt)
+        same_file = os.path.lexists(new) and new_name.lower() == entry.name.lower()
+        if os.path.lexists(new) and not same_file:
+            raise FileExistsError(f"Already exists: {new_name}")
+        os.rename(entry.path, new)
+        return new
 
     def search(self, path: str, pattern: str) -> Iterator[Entry]:
         match = _matcher(pattern)
@@ -245,6 +286,45 @@ class S3Backend(Backend):
                 batch = []
         if batch:
             self._delete_batch(bucket, batch)
+
+    def rename(self, entry: Entry, new_name: str) -> str:
+        """S3 has no rename: copy every object to the new key, then delete the old ones.
+        Returns the new path."""
+        if entry.is_bucket:
+            raise PermissionError("Renaming buckets is not supported")
+        new_name = check_new_name(new_name)
+        bucket, key = split_s3(entry.path)
+        head = key.rstrip("/").rpartition("/")[0]
+        head = head + "/" if head else ""
+        new_key = head + new_name + ("/" if entry.is_dir else "")
+        if new_key == key:
+            return entry.path
+        if self._name_taken(bucket, new_key):
+            raise FileExistsError(f"Already exists: {new_name}")
+        if not entry.is_dir:
+            self.client.copy({"Bucket": bucket, "Key": key}, bucket, new_key)
+            self.client.delete_object(Bucket=bucket, Key=key)
+            return f"{bucket}/{new_key}"
+        old_keys = [obj["Key"] for obj in self._iter_objects(bucket, key)]
+        for k in old_keys:  # copy everything first so a failure never loses data
+            self.client.copy({"Bucket": bucket, "Key": k}, bucket, new_key + k[len(key):])
+        for i in range(0, len(old_keys), 1000):
+            self._delete_batch(bucket, [{"Key": k} for k in old_keys[i:i + 1000]])
+        return f"{bucket}/{new_key}"
+
+    def _name_taken(self, bucket: str, key: str) -> bool:
+        """True if a file "key" or a folder "key/" already exists."""
+        key = key.rstrip("/")
+        resp = self.client.list_objects_v2(Bucket=bucket, Prefix=key + "/", MaxKeys=1)
+        if resp.get("KeyCount", 0) > 0:
+            return True
+        try:
+            self.client.head_object(Bucket=bucket, Key=key)
+            return True
+        except self.client.exceptions.ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
 
     def _delete_batch(self, bucket: str, objs: list[dict]) -> None:
         resp = self.client.delete_objects(Bucket=bucket, Delete={"Objects": objs, "Quiet": True})

@@ -24,11 +24,21 @@ class InputDialog(ModalScreen[str | None]):
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [("escape", "cancel", "Cancel")]
 
-    def __init__(self, title: str, placeholder: str = "", value: str = "") -> None:
+    def __init__(self, title: str, placeholder: str = "", value: str = "",
+                 select: tuple[int, int] | None = None) -> None:
         super().__init__(classes="dialog-screen")
         self._title = title
         self._placeholder = placeholder
         self._value = value
+        self._select = select  # (start, end) of value to pre-select
+
+    def on_mount(self) -> None:
+        if self._select is not None:
+            from textual.widgets.input import Selection
+
+            inp = self.query_one(Input)
+            inp.focus()
+            inp.selection = Selection(*self._select)
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
