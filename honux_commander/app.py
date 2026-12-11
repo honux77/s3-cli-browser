@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from datetime import datetime
 
@@ -51,6 +53,19 @@ def parse_location(loc: str) -> tuple[str, str]:
             path += "/"
         return "s3", path
     return "local", os.path.abspath(os.path.expanduser(loc))
+
+
+def open_with_system(path: str) -> None:
+    """Open a local file or folder with the OS default app (Finder for folders on macOS)."""
+    if sys.platform == "darwin":
+        cmd = ["open", path]
+    elif sys.platform.startswith("win"):
+        os.startfile(path)  # type: ignore[attr-defined]
+        return
+    else:
+        cmd = ["xdg-open", path]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def location_of(backend: Backend, path: str) -> str:
@@ -355,6 +370,10 @@ class FilePanel(Vertical):
                 self.load(self.backend.parent(e.path) or self.backend.root(), e.path)
         elif e.is_dir:
             self.load(e.path)
+        elif self.backend.kind == "local":
+            self.app.open_external(e.path)
+        else:
+            self.app.notify("로컬 파일만 실행할 수 있습니다.", timeout=3)
 
     def go_up(self) -> None:
         if self.search:
@@ -398,6 +417,7 @@ class CommanderApp(App):
         Binding("/,ctrl+f", "search", "Search"),
         Binding("f2,s", "toggle_source", "Local⇄S3"),
         Binding("g", "goto", "Go"),
+        Binding("o", "open_folder", "Finder"),
         Binding("b", "bookmark", "Bookmark"),
         Binding("ctrl+u", "swap_panels", "Swap", show=False),
         Binding("ctrl+r,r", "refresh", "Refresh"),
@@ -554,6 +574,21 @@ class CommanderApp(App):
 
     def action_quit_app(self) -> None:
         self.exit()
+
+    def open_external(self, path: str) -> None:
+        try:
+            open_with_system(path)
+        except OSError as exc:
+            self.show_error(f"Open failed: {exc}")
+        else:
+            self.show_status(f"Opened {path}")
+
+    def action_open_folder(self) -> None:
+        panel = self.active
+        if panel.backend.kind != "local":
+            self.show_error("Open folder works only for local panels")
+            return
+        self.open_external(panel.location)
 
     def action_switch_panel(self) -> None:
         self.set_active(self.other)

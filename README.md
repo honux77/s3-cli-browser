@@ -22,7 +22,8 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 | 키 | 동작 |
 |---|---|
 | `Tab` | 패널 전환 |
-| `Enter` / `Backspace` | 폴더 열기 / 상위로 |
+| `Enter` / `Backspace` | 폴더 열기 (로컬 파일은 시스템 기본 앱으로 열기) / 상위로 |
+| `o` | 현재 위치(로컬)를 Finder(파일 관리자)에서 열기 |
 | `Space` (`Insert`), `Ctrl+A` | 항목 마킹 / 전체 마킹 토글 |
 | `F5` `c` | 복사 → 반대 패널 (로컬→S3 업로드, S3→로컬 다운로드, S3→S3 복사) |
 | `F6` `m` | 이동 (복사 후 원본 삭제) |

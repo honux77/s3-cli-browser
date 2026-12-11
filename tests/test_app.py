@@ -120,3 +120,45 @@ def test_rename(env):
             assert "dir" not in names(right)
 
     asyncio.run(run())
+
+
+def test_open_with_system(env, monkeypatch):
+    tmp, client = env
+    opened = []
+    monkeypatch.setattr("honux_commander.app.open_with_system", opened.append)
+
+    async def run():
+        app = CommanderApp(str(tmp), "s3://bkt/")
+        app._s3 = S3Backend(client=client)
+        async with app.run_test(size=(140, 40)) as pilot:
+            left, right = app.query_one("#left"), app.query_one("#right")
+            await settle(pilot, app, lambda: "hello.txt" in names(left) and "dir" in names(right))
+
+            # Enter on a local file opens it with the system app
+            left.table.move_cursor(row=names(left).index("hello.txt"))
+            await pilot.press("enter")
+            await pilot.pause()
+            assert opened == [str(tmp / "hello.txt")]
+
+            # o opens the current local folder
+            await pilot.press("o")
+            await pilot.pause()
+            assert opened[-1] == str(tmp)
+
+            # nothing is opened from S3
+            await pilot.press("tab")
+            await pilot.press("o")
+            await pilot.pause()
+            assert len(opened) == 2
+
+            # Enter on an S3 file shows an info toast instead
+            right.table.move_cursor(row=names(right).index("dir"))
+            await pilot.press("enter")  # into dir/
+            await settle(pilot, app, lambda: "remote.txt" in names(right))
+            right.table.move_cursor(row=names(right).index("remote.txt"))
+            await pilot.press("enter")
+            await pilot.pause()
+            assert len(opened) == 2
+            assert any("로컬 파일만" in str(n.message) for n in app._notifications)
+
+    asyncio.run(run())
