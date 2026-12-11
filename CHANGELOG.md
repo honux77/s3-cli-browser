@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- 이미지 미리보기: `F3` / `p`로 켜고 끔. 반대쪽 패널 자리에 커서 위치 이미지를 표시 (kitty 그래픽 프로토콜·Sixel 지원 터미널은 원래 해상도, 그 외 컬러 블록), S3는 20MB 이하만 내려받아 표시, 새 의존성 `textual-image`(Pillow)
 - 로컬 파일에서 `Enter`: 시스템 기본 앱으로 열기 (macOS `open`, Linux `xdg-open`, Windows 연결 프로그램), S3 파일은 안내 메시지 표시
 - `o`: 현재 로컬 위치를 Finder(파일 관리자)에서 열기
 - 종료 시 양쪽 패널 위치와 활성 패널을 `~/.config/honux-commander/session.json`에 저장하고, 인자 없이 실행하면 복원 (사라진 폴더는 가장 가까운 상위 폴더로), `--no-restore`로 끌 수 있음

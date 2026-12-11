@@ -90,6 +90,7 @@ def main() -> None:
         "--additional-hooks-dir", str(hooks),
         # Textual loads widgets/styles lazily
         "--collect-submodules", "textual",
+        "--collect-submodules", "textual_image",
         "--collect-data", "textual",
         "--collect-data", "boto3",
         *botocore_data_args(),

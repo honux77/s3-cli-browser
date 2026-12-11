@@ -85,6 +85,7 @@ class Backend:
     def search(self, path: str, pattern: str) -> Iterator[Entry]: ...
     def walk(self, entry: Entry) -> Iterator[WalkItem]: ...
     def join_rel(self, path: str, rel: str) -> str: ...
+    def read_bytes(self, path: str) -> bytes: ...
     def can_write(self, path: str) -> bool:
         return True
 
@@ -187,6 +188,10 @@ class LocalBackend(Backend):
     def join_rel(self, path: str, rel: str) -> str:
         return os.path.join(path, *rel.split("/"))
 
+    def read_bytes(self, path: str) -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
 
 # --------------------------------------------------------------------------- s3
 
@@ -265,6 +270,10 @@ class S3Backend(Backend):
         key = f"{prefix}{name}/"
         self.client.put_object(Bucket=bucket, Key=key, Body=b"")
         return f"{bucket}/{key}"
+
+    def read_bytes(self, path: str) -> bytes:
+        bucket, key = split_s3(path)
+        return self.client.get_object(Bucket=bucket, Key=key)["Body"].read()
 
     def _iter_objects(self, bucket: str, prefix: str):
         paginator = self.client.get_paginator("list_objects_v2")

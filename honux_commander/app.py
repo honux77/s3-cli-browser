@@ -19,6 +19,7 @@ from textual.widgets import DataTable, Footer, Label, ProgressBar, Static
 from .backends import Backend, Entry, LocalBackend, S3Backend, safe_cwd
 from .bookmarks import Bookmarks
 from .dialogs import ConfirmDialog, GoDialog, InputDialog
+from .preview import PreviewPane
 from .session import Session, existing_dir, load_session, save_session
 from .transfer import copy_entries, move_entries
 
@@ -402,6 +403,8 @@ class CommanderApp(App):
     TITLE = "Honux Commander"
     CSS = """
     #panels { height: 1fr; }
+    #preview { display: none; }
+    #panels.previewing > #preview { display: block; }
     """
 
     BINDINGS = [
@@ -418,6 +421,7 @@ class CommanderApp(App):
         Binding("f2,s", "toggle_source", "Local⇄S3"),
         Binding("g", "goto", "Go"),
         Binding("o", "open_folder", "Finder"),
+        Binding("f3,p", "toggle_preview", "Preview"),
         Binding("b", "bookmark", "Bookmark"),
         Binding("ctrl+u", "swap_panels", "Swap", show=False),
         Binding("ctrl+r,r", "refresh", "Refresh"),
@@ -453,6 +457,7 @@ class CommanderApp(App):
         self.bookmarks = Bookmarks()
         self.busy = False
         self._last_progress = 0.0
+        self.preview_on = False
 
     @staticmethod
     def _local_arg(loc: str) -> str:
@@ -513,6 +518,7 @@ class CommanderApp(App):
         with Horizontal(id="panels"):
             yield self._make_panel(self._initial[0], "left")
             yield self._make_panel(self._initial[1], "right")
+            yield PreviewPane(id="preview")
         yield StatusBar("Tab: switch panel · Enter: open · Backspace: up · Space: mark", id="status")
         yield Footer()
 
@@ -537,7 +543,52 @@ class CommanderApp(App):
         self._active = panel
         for p in self.query(FilePanel):
             p.set_class(p is panel, "active")
+        self._layout_preview()
         panel.table.focus()
+
+    # ------------------------------------------------------------ preview
+
+    @property
+    def preview(self) -> PreviewPane:
+        return self.query_one("#preview", PreviewPane)
+
+    def _layout_preview(self) -> None:
+        """With preview on, the pane takes the place of the inactive panel."""
+        active = self._active
+        for p in self.query(FilePanel):
+            p.display = p is active or not self.preview_on
+        if not self.preview_on:
+            return
+        panels = self.query_one("#panels")
+        if active.id == "left":
+            panels.move_child(self.preview, after=active)
+        else:
+            panels.move_child(self.preview, before=active)
+        self.update_preview()
+
+    def update_preview(self) -> None:
+        if not self.preview_on:
+            return
+        panel = self.active
+        e = panel.current()
+        if e is None or e is UP:
+            self.preview.show(panel.backend, None)
+            return
+        info = "" if e.is_dir else f"{human_size(e.size)}  {fmt_time(e.mtime)}".strip()
+        self.preview.show(panel.backend, e, info)
+
+    def action_toggle_preview(self) -> None:
+        self.preview_on = not self.preview_on
+        self.query_one("#panels").set_class(self.preview_on, "previewing")
+        if not self.preview_on:
+            self.preview.clear()
+        self._layout_preview()
+        self.active.table.focus()
+
+    @on(DataTable.RowHighlighted)
+    def _row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if self.preview_on and event.data_table.parent is getattr(self, "_active", None):
+            self.update_preview()
 
     @on(DataTable.RowSelected)
     def _row_selected(self, event: DataTable.RowSelected) -> None:

@@ -162,3 +162,59 @@ def test_open_with_system(env, monkeypatch):
             assert any("로컬 파일만" in str(n.message) for n in app._notifications)
 
     asyncio.run(run())
+
+
+def _png(w=40, h=20) -> bytes:
+    import io
+
+    from PIL import Image as PILImage
+
+    buf = io.BytesIO()
+    PILImage.new("RGB", (w, h), (200, 30, 30)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_preview_toggle(env):
+    tmp, client = env
+    (tmp / "pic.png").write_bytes(_png())
+    client.put_object(Bucket="bkt", Key="remote.png", Body=_png(30, 30))
+
+    async def run():
+        app = CommanderApp(str(tmp), "s3://bkt/")
+        app._s3 = S3Backend(client=client)
+        async with app.run_test(size=(140, 40)) as pilot:
+            left, right = app.query_one("#left"), app.query_one("#right")
+            preview = app.preview
+            await settle(pilot, app, lambda: "pic.png" in names(left) and "remote.png" in names(right))
+            assert not preview.display
+
+            # p: preview replaces the inactive (right) panel
+            left.table.move_cursor(row=names(left).index("pic.png"))
+            await pilot.press("p")
+            await settle(pilot, app, lambda: preview.image.image is not None)
+            assert preview.display and not right.display and left.display
+            assert preview.image.image.size == (40, 20)
+            order = list(app.query_one("#panels").children)
+            assert order.index(preview) > order.index(left)  # shown right of the active panel
+
+            # moving to a non-image clears the picture
+            left.table.move_cursor(row=names(left).index("hello.txt"))
+            await settle(pilot, app, lambda: preview.image.image is None)
+            assert preview.shown == ("local", str(tmp / "hello.txt"))
+
+            # Tab: right panel comes back, preview moves to the left side and follows it (S3 image)
+            await pilot.press("tab")
+            assert app.active is right and right.display and not left.display
+            order = list(app.query_one("#panels").children)
+            assert order.index(preview) < order.index(right)
+            right.table.move_cursor(row=names(right).index("remote.png"))
+            await settle(pilot, app, lambda: preview.image.image is not None)
+            assert preview.image.image.size == (30, 30)
+
+            # toggle off: both panels back, image released
+            await pilot.press("p")
+            await pilot.pause()
+            assert not preview.display and left.display and right.display
+            assert preview.image.image is None
+
+    asyncio.run(run())
